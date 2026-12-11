@@ -8,7 +8,12 @@ from typing import Any, Iterable
 from ferrite_coerc_eq.calcine_batch.contracts import BatchIntakeConfig, CalcineBoatRecord
 from ferrite_coerc_eq.calcine_batch.service import CalcineBatchService
 from ferrite_coerc_eq.coercive_grad.service import CoerciveGradService, default_model_weights
-from ferrite_coerc_eq.ferrite_ckpt.contracts import RevisionConflictError
+from ferrite_coerc_eq.ferrite_ckpt.contracts import (
+    IdempotencyConflictError,
+    RevisionConflictError,
+    RuleVersionConflictError,
+)
+from ferrite_coerc_eq.ferrite_ckpt.ordering import FifoTicketLock
 from ferrite_coerc_eq.ferrite_ckpt.service import DEFAULT_CHECKPOINT_ID, FerriteCheckpointStore
 from ferrite_coerc_eq.flux_replay.service import FluxReplayService, generate_kiln_lots
 from ferrite_coerc_eq.hysteresis_sum.service import HysteresisSumService
@@ -16,6 +21,9 @@ from ferrite_coerc_eq.magnet_gate.contracts import MagnetGatePolicy
 from ferrite_coerc_eq.magnet_gate.service import MagnetGateService, load_gate_policy
 from ferrite_coerc_eq.oxide_norm.contracts import OxideScaleRule
 from ferrite_coerc_eq.oxide_norm.service import OxideNormService, build_default_rule, load_default_rule, safe_scaled_ratio
+
+# Bounded re-evaluation attempts when a rule switch lands while a batch is in flight.
+MAX_RULE_REBASE_ATTEMPTS = 4
 
 
 class FerriteCoercivityPipeline:
@@ -27,6 +35,11 @@ class FerriteCoercivityPipeline:
         self._batch = CalcineBatchService()
         self._reducer = HysteresisSumService()
         self._replay = FluxReplayService()
+        # FIFO admission serializes end-to-end batch accounting so concurrent
+        # submissions settle in request-arrival (receipt) order: every batch is
+        # computed and committed against one stable checkpoint snapshot, eliminating
+        # lost-update overwrites and making concurrency identical to sequential posting.
+        self._accounting_lock = FifoTicketLock()
         self._store.ensure_initialized(load_default_rule(), load_gate_policy())
         active = self._store.get_active_rule()
         assert active is not None
@@ -72,50 +85,114 @@ class FerriteCoercivityPipeline:
         rule_version = str(payload.get("rule_version", "")).strip()
         if not rule_version:
             raise ValueError("rule_version is required")
-        new_rule = build_default_rule(
-            rule_version=rule_version,
-            feature_means=payload.get("feature_means", list(self._rule.feature_means)),
-            feature_scales=payload.get("feature_scales", list(self._rule.feature_scales)),
-            missing_sentinels=payload.get("missing_sentinels", list(self._rule.missing_sentinels)),
-            ridge_lambda=float(payload.get("ridge_lambda", self._rule.ridge_lambda)),
-            learning_rate=float(payload.get("learning_rate", self._rule.learning_rate)),
-            grad_clip_norm=float(payload.get("grad_clip_norm", self._rule.grad_clip_norm)),
-        )
-        pol_raw = payload.get("gate_policy")
-        new_policy = self._policy if not isinstance(pol_raw, dict) else MagnetGatePolicy(
-            float(pol_raw.get("hcj_min_ka_m", self._policy.hcj_min_ka_m)),
-            float(pol_raw.get("hcj_max_ka_m", self._policy.hcj_max_ka_m)),
-            tuple(pol_raw.get("longtail_grades", self._policy.longtail_grades)),
-            float(pol_raw.get("longtail_hcj_min_ka_m", self._policy.longtail_hcj_min_ka_m)),
-            float(pol_raw.get("longtail_hcj_max_ka_m", self._policy.longtail_hcj_max_ka_m)),
-            float(pol_raw.get("longtail_min_weight", self._policy.longtail_min_weight)),
-            float(pol_raw.get("probe_spike_delta_ka_m", self._policy.probe_spike_delta_ka_m)),
-            float(pol_raw.get("probe_spike_downweight", self._policy.probe_spike_downweight)),
-            float(pol_raw.get("accretion_rpm_floor", self._policy.accretion_rpm_floor)),
-            float(pol_raw.get("accretion_rpm_ceiling", self._policy.accretion_rpm_ceiling)),
-            float(pol_raw.get("accretion_downweight", self._policy.accretion_downweight)),
-            float(pol_raw.get("max_shard_quarantine_ratio", self._policy.max_shard_quarantine_ratio)),
-        )
-        ckpt = self._store.register_rule(new_rule, policy=new_policy, activate=True)
-        self._rule, self._policy = new_rule, new_policy
-        changed = self._grad.bind_rule(new_rule, weights=ckpt.weights)
-        return {"rule": new_rule.to_dict(), "checkpoint": ckpt.to_dict(), "stale_state_cleared": changed}
+        with self._accounting_lock:
+            new_rule = build_default_rule(
+                rule_version=rule_version,
+                feature_means=payload.get("feature_means", list(self._rule.feature_means)),
+                feature_scales=payload.get("feature_scales", list(self._rule.feature_scales)),
+                missing_sentinels=payload.get("missing_sentinels", list(self._rule.missing_sentinels)),
+                ridge_lambda=float(payload.get("ridge_lambda", self._rule.ridge_lambda)),
+                learning_rate=float(payload.get("learning_rate", self._rule.learning_rate)),
+                grad_clip_norm=float(payload.get("grad_clip_norm", self._rule.grad_clip_norm)),
+            )
+            pol_raw = payload.get("gate_policy")
+            new_policy = self._policy if not isinstance(pol_raw, dict) else MagnetGatePolicy(
+                float(pol_raw.get("hcj_min_ka_m", self._policy.hcj_min_ka_m)),
+                float(pol_raw.get("hcj_max_ka_m", self._policy.hcj_max_ka_m)),
+                tuple(pol_raw.get("longtail_grades", self._policy.longtail_grades)),
+                float(pol_raw.get("longtail_hcj_min_ka_m", self._policy.longtail_hcj_min_ka_m)),
+                float(pol_raw.get("longtail_hcj_max_ka_m", self._policy.longtail_hcj_max_ka_m)),
+                float(pol_raw.get("longtail_min_weight", self._policy.longtail_min_weight)),
+                float(pol_raw.get("probe_spike_delta_ka_m", self._policy.probe_spike_delta_ka_m)),
+                float(pol_raw.get("probe_spike_downweight", self._policy.probe_spike_downweight)),
+                float(pol_raw.get("accretion_rpm_floor", self._policy.accretion_rpm_floor)),
+                float(pol_raw.get("accretion_rpm_ceiling", self._policy.accretion_rpm_ceiling)),
+                float(pol_raw.get("accretion_downweight", self._policy.accretion_downweight)),
+                float(pol_raw.get("max_shard_quarantine_ratio", self._policy.max_shard_quarantine_ratio)),
+            )
+            ckpt = self._store.register_rule(new_rule, policy=new_policy, activate=True)
+            self._rule, self._policy = new_rule, new_policy
+            changed = self._grad.bind_rule(new_rule, weights=ckpt.weights)
+            return {"rule": new_rule.to_dict(), "checkpoint": ckpt.to_dict(), "stale_state_cleared": changed}
 
     def align_batch(
         self, batch_key: str, raw_records: Iterable[CalcineBoatRecord | dict[str, Any]],
         chunk_size: int = 16, cutoff_ts: int | None = None, window_start_ts: int | None = None,
         expected_revision: int | None = None, pad_tail: bool = False,
     ) -> dict[str, Any]:
-        """Run end-to-end kiln batch alignment and persist idempotent checkpoint receipt."""
+        """Run end-to-end kiln batch alignment and persist idempotent checkpoint receipt.
+
+        Concurrent submissions are serialized so weights and residuals settle exactly as
+        if the batches had been posted one at a time in receipt order. If the active rule
+        changes while a batch is in flight, the system (not the caller) decides posting
+        timing: the batch is re-evaluated under the current rule before it is allowed to
+        touch the checkpoint, so an old-rule batch can never modify new-rule weights.
+        """
         if not batch_key or not str(batch_key).strip():
             raise ValueError("batch_key is required")
+        norm_batch_key = str(batch_key).strip()
+        # Intake (window clipping, canonical ordering, payload digest) is independent of
+        # the active rule, so compute it once up front: retries reuse the same hash and
+        # the idempotency conflict check still sees the incoming payload digest.
+        intake = self._batch.ingest_and_slice(
+            raw_records, BatchIntakeConfig(max(1, int(chunk_size)), 0.05, cutoff_ts, window_start_ts, pad_tail),
+        )
+        with self._accounting_lock:
+            # Idempotent fast path: a retried batch returns the original receipt without
+            # re-running calibration, even when the caller retries concurrently. A
+            # re-submission carrying a different payload under the same key still 409s.
+            existing = self._store.get_receipt(norm_batch_key)
+            if existing is not None:
+                if existing.payload_hash != intake.payload_hash:
+                    raise IdempotencyConflictError(
+                        f"batch_key '{norm_batch_key}' already exists with different payload digest"
+                    )
+                return self._build_idempotent_result(existing)
+
+            rebase_count = 0
+            while True:
+                result = self._evaluate_batch_once(intake)
+                try:
+                    commit = self._store.commit_batch(
+                        norm_batch_key, intake.payload_hash, result["step"].updated_weights,
+                        result["aggregate"].active_count, result["gate_report"].quarantined_count,
+                        result["step"].total_weight, result["reconcile"].post_mae,
+                        result["summary"], expected_revision,
+                    )
+                except RuleVersionConflictError:
+                    rebase_count += 1
+                    if rebase_count > MAX_RULE_REBASE_ATTEMPTS:
+                        raise
+                    # The rule switched while this batch was in flight. The system keeps
+                    # accepting measurements but re-evaluates the batch under the rule
+                    # currently bound to the checkpoint before posting it.
+                    self._sync_from_store()
+                    continue
+                self._grad.bind_rule(self._rule, weights=commit.checkpoint.weights)
+                response = self._build_commit_response(norm_batch_key, commit, result, rebase_count)
+                return response
+
+    def _build_idempotent_result(self, receipt: Any) -> dict[str, Any]:
+        ckpt = self._store.get_checkpoint(receipt.checkpoint_id)
+        assert ckpt is not None
+        return {
+            "batch_key": receipt.batch_key, "idempotent_replay": True,
+            "rule_version": receipt.rule_version, "rule_digest": receipt.rule_digest,
+            "intake": {
+                "payload_hash": receipt.payload_hash,
+                "accepted_count": receipt.accepted_count,
+                "quarantined_count": receipt.quarantined_count,
+            },
+            "aggregate": {}, "gate": {}, "health": {}, "grad_step": {},
+            "reconciliation": {}, "checkpoint": ckpt.to_dict(),
+        }
+
+    def _evaluate_batch_once(self, intake: Any) -> dict[str, Any]:
+        """Evaluate one ingested batch end-to-end against one stable rule/checkpoint snapshot."""
         rule, policy = self._sync_from_store()
         ckpt = self._store.get_checkpoint(DEFAULT_CHECKPOINT_ID)
         assert ckpt is not None
 
-        intake = self._batch.ingest_and_slice(
-            raw_records, BatchIntakeConfig(max(1, int(chunk_size)), 0.05, cutoff_ts, window_start_ts, pad_tail),
-        )
         norm_svc, gate_svc = OxideNormService(rule), MagnetGateService(policy)
         norm_shards = [norm_svc.normalize_shard(s, rule) for s in intake.shards]
         gate_report = gate_svc.evaluate_shards(norm_shards, policy)
@@ -139,14 +216,22 @@ class FerriteCoercivityPipeline:
             "hcj_std": round(aggregate.hcj_metrics.std, 6), "gate_verdict": health.verdict,
             "pre_mae": round(reconcile.pre_mae, 6), "post_mae": round(reconcile.post_mae, 6),
         }
-        commit = self._store.commit_batch(
-            str(batch_key).strip(), intake.payload_hash, step.updated_weights, aggregate.active_count,
-            gate_report.quarantined_count, step.total_weight, reconcile.post_mae, summary, expected_revision,
+        return {
+            "rule": rule, "intake": intake, "norm_shards": norm_shards,
+            "gate_report": gate_report, "aggregate": aggregate, "health": health,
+            "step": step, "reconcile": reconcile, "summary": summary,
+            "payload_hash": intake.payload_hash,
+        }
+
+    def _build_commit_response(self, batch_key: str, commit: Any, result: dict[str, Any], rebase_count: int) -> dict[str, Any]:
+        intake, aggregate = result["intake"], result["aggregate"]
+        gate_report, health, step, reconcile = (
+            result["gate_report"], result["health"], result["step"], result["reconcile"],
         )
-        self._grad.bind_rule(rule, weights=commit.checkpoint.weights)
         return {
             "batch_key": commit.receipt.batch_key, "idempotent_replay": commit.idempotent_replay,
-            "rule_version": rule.rule_version, "rule_digest": rule.rule_digest,
+            "rule_version": result["rule"].rule_version, "rule_digest": result["rule"].rule_digest,
+            "rule_rebased": rebase_count > 0, "rule_rebase_count": rebase_count,
             "intake": {
                 "total_input": intake.total_input, "active_count": intake.active_count,
                 "padded_count": intake.padded_count, "future_clipped_count": intake.future_clipped_count,
@@ -158,9 +243,10 @@ class FerriteCoercivityPipeline:
 
     def retract_shard(self, batch_key: str, reason: str = "late_kiln_lot_retraction") -> dict[str, Any]:
         """Retract a previously committed kiln batch and restore checkpoint state."""
-        res = self._store.retract_lot(batch_key, reason=reason)
-        self._sync_from_store()
-        return res.to_dict()
+        with self._accounting_lock:
+            res = self._store.retract_lot(batch_key, reason=reason)
+            self._sync_from_store()
+            return res.to_dict()
 
     def inspect_checkpoints(self, limit: int = 20) -> dict[str, Any]:
         """Return active rule, checkpoints, recent receipts, and snapshot history."""

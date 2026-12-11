@@ -81,13 +81,18 @@
 ```
 错误语义：
 - `400`：请求 JSON 非法或缺少 `batch_key` / `records`。
-- `409`：同 `batch_key` 负载哈希冲突（幂等冲突）或 `expected_revision` 与当前检查点修订号不匹配（乐观锁冲突）。
+- `409`：同 `batch_key` 负载哈希冲突（幂等冲突）、`expected_revision` 与当前检查点修订号不匹配（乐观锁冲突），或批次绑定的规则版本与当前检查点生效规则不一致（换版冲突，HTTP 层由系统自动重算时不会外抛）。
+
+并发与换版语义：
+- 未携带 `expected_revision` 的并发批次按请求到达（回执）顺序串行入账，终态权重、总权重与残差 MAE 与按相同顺序逐批顺序入账严格一致，不丢批次、不重复校准。
+- 同 `batch_key` 断线重试返回原回执（`idempotent_replay=true`），校准仅生效一次。
+- 工艺换版后在途旧规则批次不得写入新规则检查点；流水线在提交边界自动按新规则重算（回执字段 `rule_rebased` / `rule_rebase_count`），测量报数不中断。
 
 ### `GET /ferrite/checkpoints`
 返回当前检查点列表、生效规则摘要与最近批次提交回执。
 
 ### `POST /ferrite/shards/retract`
-请求体 `{"batch_key": "lot-20261210-001", "reason": "late_kiln_retest"}`，撤回指定已提交批次并回滚检查点。若 `batch_key` 不存在返回 `404`，若已撤回则幂等返回原撤回结果。
+请求体 `{"batch_key": "lot-20261210-001", "reason": "late_kiln_retest"}`，撤回指定已提交批次并回滚检查点。若 `batch_key` 不存在返回 `404`，若已撤回则幂等返回原撤回结果；若该批次绑定的规则版本与当前检查点生效规则不一致（例如换版后撤回旧批），返回 `409` 且检查点保持新规则状态不变。
 
 ### `POST /ferrite/rules`
 请求体提交新版本规则参数，注册并激活规则后自动使下一次累积清空旧版本缓存，返回新规则版本与 `rule_digest`。

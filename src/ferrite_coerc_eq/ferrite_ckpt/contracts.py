@@ -16,6 +16,10 @@ class IdempotencyConflictError(RuntimeError):
     """Raised when a batch_key is re-submitted with a different canonical payload digest."""
 
 
+class RuleVersionConflictError(RuntimeError):
+    """Raised when a commit targets a checkpoint bound to a different active rule version."""
+
+
 class LotNotFoundError(KeyError):
     """Raised when attempting to retract an unknown batch_key."""
 

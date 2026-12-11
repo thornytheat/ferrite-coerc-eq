@@ -16,6 +16,7 @@ from ferrite_coerc_eq.oxide_norm.contracts import OxideScaleRule
 from .contracts import (
     CheckpointRecord, CommitBatchResult, IdempotencyConflictError,
     LotNotFoundError, LotReceipt, RetractionResult, RevisionConflictError,
+    RuleVersionConflictError,
 )
 
 DEFAULT_CHECKPOINT_ID = "primary"
@@ -152,6 +153,16 @@ class FerriteCheckpointStore:
                 ckpt = self.get_checkpoint(checkpoint_id)
                 if ckpt is None:
                     raise RuntimeError(f"Checkpoint '{checkpoint_id}' is not initialized")
+                # Rule-binding guard: a batch computed under an old rule must never
+                # overwrite a checkpoint already bound to a newly activated rule.
+                if (
+                    new_weights.rule_version != ckpt.rule_version
+                    or (new_weights.rule_digest and ckpt.rule_digest and new_weights.rule_digest != ckpt.rule_digest)
+                ):
+                    raise RuleVersionConflictError(
+                        f"Batch bound to rule {new_weights.rule_version}/{new_weights.rule_digest} "
+                        f"cannot commit to checkpoint bound to {ckpt.rule_version}/{ckpt.rule_digest}"
+                    )
                 target_rev = ckpt.revision if expected_revision is None else expected_revision
                 if target_rev != ckpt.revision:
                     raise RevisionConflictError(f"Expected revision {target_rev}, current is {ckpt.revision}")
@@ -186,6 +197,16 @@ class FerriteCheckpointStore:
                     self._conn.execute("COMMIT")
                     return RetractionResult(batch_key, ckpt, True, ckpt.revision, reason)
                 prev_w = CoerciveModelWeights.from_dict(json.loads(row["prev_weights_json"]))
+                # Rule-binding guard: a lot committed under an old rule must not roll a
+                # checkpoint that has since switched to a new rule back onto old weights.
+                if (
+                    prev_w.rule_version != ckpt.rule_version
+                    or (prev_w.rule_digest and ckpt.rule_digest and prev_w.rule_digest != ckpt.rule_digest)
+                ):
+                    raise RuleVersionConflictError(
+                        f"Cannot retract lot '{batch_key}' bound to rule {prev_w.rule_version}: "
+                        f"checkpoint is now bound to {ckpt.rule_version}"
+                    )
                 prev_samples, prev_weight, prev_mae = int(row["prev_accum_samples"]), float(row["prev_total_weight"]), float(row["prev_residual_mae"])
                 old_rev, new_rev, wj = ckpt.revision, ckpt.revision + 1, json.dumps(prev_w.to_dict(), sort_keys=True)
                 self._conn.execute("UPDATE lot_receipts SET status='retracted', retracted_at=? WHERE batch_key=?", (now, batch_key))

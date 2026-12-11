@@ -11,6 +11,7 @@ from ferrite_coerc_eq.ferrite_ckpt.contracts import (
     IdempotencyConflictError,
     LotNotFoundError,
     RevisionConflictError,
+    RuleVersionConflictError,
 )
 from ferrite_coerc_eq.ferrite_ckpt.service import FerriteCheckpointStore
 from ferrite_coerc_eq.magnet_gate.service import load_gate_policy
@@ -93,6 +94,50 @@ class TestFerriteCkpt(unittest.TestCase):
         self.assertEqual(ckpt_v2.accum_samples, 0)
         self.assertEqual(ckpt_v2.weights.coeffs, (0.0, 0.0, 0.0, 0.0))
         self.assertGreaterEqual(len(self.store.list_history()), 2)
+
+    def test_old_rule_batch_cannot_commit_after_rule_switch(self) -> None:
+        # A v1 batch lands first; then the rule is activated while another v1 batch
+        # is still in flight. The stale v1 commit must be rejected, leaving the new
+        # rule checkpoint untouched.
+        self.store.commit_batch("lot-v1-a", "h-a", self._weights(285.0), 12, 0, 12.0, 1.4, {})
+        rule_v2 = build_default_rule(rule_version="ckpt-v2", learning_rate=0.04)
+        self.store.register_rule(rule_v2, self.policy, activate=True)
+
+        stale_v1_weights = self._weights(290.0)  # still bound to ckpt-v1
+        with self.assertRaises(RuleVersionConflictError):
+            self.store.commit_batch("lot-v1-stale", "h-stale", stale_v1_weights, 9, 0, 9.0, 1.1, {})
+
+        ckpt = self.store.get_checkpoint()
+        assert ckpt is not None
+        self.assertEqual(ckpt.rule_version, "ckpt-v2")
+        self.assertEqual(ckpt.accum_samples, 0)
+        self.assertIsNone(self.store.get_receipt("lot-v1-stale"))
+
+    def test_new_rule_batch_commits_cleanly_after_switch(self) -> None:
+        self.store.register_rule(build_default_rule(rule_version="ckpt-v2", learning_rate=0.04), self.policy, activate=True)
+        rule_v2 = build_default_rule(rule_version="ckpt-v2", learning_rate=0.04)
+        result = self.store.commit_batch("lot-v2", "h-v2", self._weights(274.0, rule_v2), 6, 0, 6.0, 1.0, {})
+        self.assertEqual(result.checkpoint.rule_version, "ckpt-v2")
+        self.assertEqual(result.checkpoint.revision, 2)  # initial 0, rule switch bumped to 1
+        self.assertEqual(result.checkpoint.accum_samples, 6)
+
+    def test_old_rule_lot_cannot_roll_back_new_rule_checkpoint(self) -> None:
+        # A v1 lot is committed, then the rule switches and a v2 lot lands. Retracting
+        # the v1 lot must not overwrite the v2 checkpoint with stale v1 weights.
+        self.store.commit_batch("lot-v1", "h-v1", self._weights(285.0), 12, 0, 12.0, 1.4, {})
+        rule_v2 = build_default_rule(rule_version="ckpt-v2", learning_rate=0.04)
+        self.store.register_rule(rule_v2, self.policy, activate=True)
+        self.store.commit_batch("lot-v2", "h-v2", self._weights(274.0, rule_v2), 7, 0, 7.0, 1.0, {})
+
+        with self.assertRaises(RuleVersionConflictError):
+            self.store.retract_lot("lot-v1", reason="late_kiln_retest")
+
+        ckpt = self.store.get_checkpoint()
+        assert ckpt is not None
+        self.assertEqual(ckpt.rule_version, "ckpt-v2")
+        self.assertEqual(ckpt.accum_samples, 7)
+        # The rejected retraction must not flip the receipt status either.
+        self.assertEqual(self.store.get_receipt("lot-v1").status, "committed")
 
 
 if __name__ == "__main__":

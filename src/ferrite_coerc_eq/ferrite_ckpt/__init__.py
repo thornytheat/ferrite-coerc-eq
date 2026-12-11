@@ -3,10 +3,13 @@
 from .contracts import (
     CheckpointRecord, CommitBatchResult, IdempotencyConflictError,
     LotNotFoundError, LotReceipt, RetractionResult, RevisionConflictError,
+    RuleVersionConflictError,
 )
+from .ordering import FifoTicketLock
 from .service import FerriteCheckpointStore
 
 __all__ = [
-    "CheckpointRecord", "CommitBatchResult", "FerriteCheckpointStore",
-    "IdempotencyConflictError", "LotNotFoundError", "LotReceipt", "RetractionResult", "RevisionConflictError",
+    "CheckpointRecord", "CommitBatchResult", "FerriteCheckpointStore", "FifoTicketLock",
+    "IdempotencyConflictError", "LotNotFoundError", "LotReceipt", "RetractionResult",
+    "RevisionConflictError", "RuleVersionConflictError",
 ]

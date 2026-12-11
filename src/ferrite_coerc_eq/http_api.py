@@ -12,6 +12,7 @@ from ferrite_coerc_eq.ferrite_ckpt.contracts import (
     IdempotencyConflictError,
     LotNotFoundError,
     RevisionConflictError,
+    RuleVersionConflictError,
 )
 from ferrite_coerc_eq.pipeline import FerriteCoercivityPipeline
 
@@ -89,7 +90,7 @@ class FerriteApiRouter:
 
         except (ValueError, TypeError, json.JSONDecodeError) as exc:
             return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
-        except (RevisionConflictError, IdempotencyConflictError) as exc:
+        except (RevisionConflictError, IdempotencyConflictError, RuleVersionConflictError) as exc:
             return HTTPStatus.CONFLICT, {"error": str(exc)}
         except LotNotFoundError as exc:
             return HTTPStatus.NOT_FOUND, {"error": str(exc)}
