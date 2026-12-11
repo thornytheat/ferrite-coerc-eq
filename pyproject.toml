@@ -1,0 +1,18 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ferrite-coerc-eq"
+version = "1.0.0"
+description = "Ferrite rotary pre-sintering kiln coercivity microbatch shard aggregation and permutation-equivalence engine"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+ferrite-coerc-eq = "ferrite_coerc_eq.cli:main"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

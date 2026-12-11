@@ -1,0 +1,15 @@
+{
+  "hcj_min_ka_m": 160.0,
+  "hcj_max_ka_m": 360.0,
+  "longtail_grades": ["La-Co", "La-Co-Ca"],
+  "longtail_hcj_min_ka_m": 340.0,
+  "longtail_hcj_max_ka_m": 450.0,
+  "longtail_min_weight": 0.85,
+  "probe_spike_delta_ka_m": 85.0,
+  "probe_spike_downweight": 0.20,
+  "accretion_rpm_floor": 0.45,
+  "accretion_rpm_ceiling": 2.40,
+  "accretion_downweight": 0.25,
+  "max_shard_quarantine_ratio": 0.35,
+  "min_active_boat_mass_kg": 0.05
+}

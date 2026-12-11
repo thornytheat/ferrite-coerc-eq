@@ -1,0 +1,45 @@
+{
+  "default_rule_version": "kiln-rule-2026.01",
+  "feature_order": [
+    "fe_sr_ratio",
+    "peak_temp_c",
+    "drum_rpm",
+    "o2_kpa"
+  ],
+  "missing_sentinels": [-999.0, -9999.0],
+  "zones": {
+    "KZ-A": {
+      "label": "preheat_feed",
+      "nominal_temp_c": 1165.0,
+      "nominal_rpm": 1.15,
+      "nominal_o2_kpa": 18.4,
+      "nominal_fe_sr": 5.82
+    },
+    "KZ-B": {
+      "label": "calcine_peak",
+      "nominal_temp_c": 1245.0,
+      "nominal_rpm": 1.28,
+      "nominal_o2_kpa": 20.6,
+      "nominal_fe_sr": 5.90
+    },
+    "KZ-C": {
+      "label": "soak_stabilize",
+      "nominal_temp_c": 1215.0,
+      "nominal_rpm": 1.22,
+      "nominal_o2_kpa": 19.5,
+      "nominal_fe_sr": 5.88
+    },
+    "KZ-D": {
+      "label": "discharge_cool",
+      "nominal_temp_c": 1180.0,
+      "nominal_rpm": 1.10,
+      "nominal_o2_kpa": 17.8,
+      "nominal_fe_sr": 5.85
+    }
+  },
+  "default_feature_means": [5.86, 1215.0, 1.20, 19.2],
+  "default_feature_scales": [0.18, 42.0, 0.25, 2.4],
+  "default_ridge_lambda": 0.015,
+  "default_learning_rate": 0.08,
+  "default_grad_clip_norm": 12.0
+}
